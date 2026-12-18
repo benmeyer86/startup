@@ -2,10 +2,13 @@ const cookieParser = require('cookie-parser');
 const bcrypt = require('bcryptjs');
 const express = require('express');
 const uuid = require('uuid');
+const { WebSocketServer, WebSocket } = require('ws');
 const { closeDatabase, connectToDatabase, getDatabase } = require('./database');
 const app = express();
 
 const authCookieName = 'token';
+let leaderboardWss;
+const leaderboardSubscriptions = new WeakMap();
 
 const suits = ['♠', '♥', '♦', '♣'];
 const ranks = ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
@@ -180,6 +183,10 @@ apiRouter.post('/games', async (req, res) => {
     ...game,
     completedAt: (game.lastPlayedAt ?? game.startedAt).toISOString(),
   });
+
+  if (success && date === getCurrentDate()) {
+    publishLeaderboardUpdates(date);
+  }
 });
 
 apiRouter.post('/auth/create', async (req, res) => {
@@ -269,6 +276,102 @@ async function findUserByToken(token) {
   return getDatabase().collection('users').findOne({ token });
 }
 
+function getCurrentDate() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function getCookieValue(header, name) {
+  const cookie = header?.split(';').map((part) => part.trim())
+    .find((part) => part.startsWith(`${name}=`));
+  if (!cookie) return null;
+  return decodeURIComponent(cookie.slice(name.length + 1));
+}
+
+function sendWebSocketMessage(socket, message) {
+  if (socket.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify(message));
+  }
+}
+
+async function getLeaderboard(metric, date, user) {
+  const scorePath = metric === 'moves' ? 'fewestMoves.moves' : 'fastestTime.time';
+  const games = getDatabase().collection('games');
+  const topGames = await games.find({
+    date,
+    success: true,
+    [scorePath]: { $type: 'number' },
+  })
+    .sort({ [scorePath]: 1, userId: 1 })
+    .limit(5)
+    .toArray();
+
+  const usernames = await getDatabase().collection('users')
+    .find({ _id: { $in: topGames.map((game) => game.userId) } })
+    .project({ username: 1 })
+    .toArray();
+  const usernameById = new Map(usernames.map((entry) => [entry._id.toString(), entry.username]));
+  const entries = await Promise.all(topGames.map(async (game) => {
+    const score = metric === 'moves' ? game.fewestMoves.moves : game.fastestTime.time;
+    const betterScores = await games.countDocuments({
+      date,
+      success: true,
+      [scorePath]: { $lt: score },
+    });
+    return {
+      rank: betterScores + 1,
+      username: usernameById.get(game.userId.toString()) ?? 'Unknown player',
+      score,
+    };
+  }));
+
+  let userEntry = null;
+  if (user) {
+    const ownGame = await games.findOne({
+      userId: user._id,
+      date,
+      success: true,
+      [scorePath]: { $type: 'number' },
+    });
+    const alreadyInTopFive = ownGame && topGames.some((game) =>
+      game.userId.toString() === user._id.toString(),
+    );
+
+    if (ownGame && !alreadyInTopFive) {
+      const score = metric === 'moves'
+        ? ownGame.fewestMoves.moves
+        : ownGame.fastestTime.time;
+      const betterScores = await games.countDocuments({
+        date,
+        success: true,
+        [scorePath]: { $lt: score },
+      });
+      userEntry = {
+        rank: betterScores + 1,
+        username: user.username,
+        score,
+      };
+    }
+  }
+
+  return { type: 'leaderboard', metric, date, entries, userEntry };
+}
+
+async function publishLeaderboardUpdates(date) {
+  if (!leaderboardWss || date !== getCurrentDate()) return;
+
+  await Promise.all([...leaderboardWss.clients].map(async (socket) => {
+    const subscription = leaderboardSubscriptions.get(socket);
+    if (!subscription || socket.readyState !== WebSocket.OPEN) return;
+
+    try {
+      const message = await getLeaderboard(subscription.metric, date, subscription.user);
+      sendWebSocketMessage(socket, message);
+    } catch (error) {
+      console.error('Could not update a leaderboard WebSocket:', error);
+    }
+  }));
+}
+
 app.use((error, req, res, next) => {
   console.error('Request failed:', error);
   if (res.headersSent) {
@@ -285,14 +388,65 @@ async function startService() {
     database.collection('users').createIndex({ token: 1 }, { unique: true, sparse: true }),
     database.collection('games').createIndex({ userId: 1, date: 1 }, { unique: true }),
     database.collection('games').createIndex({ userId: 1, lastPlayedAt: -1 }),
+    database.collection('games').createIndex({ date: 1, success: 1, 'fewestMoves.moves': 1 }),
+    database.collection('games').createIndex({ date: 1, success: 1, 'fastestTime.time': 1 }),
     database.collection('dailyDeals').createIndex({ date: 1 }, { unique: true }),
   ]);
 
   const server = app.listen(port, () => {
     console.log(`Listening on port ${port}`);
   });
+  leaderboardWss = new WebSocketServer({ server, path: '/ws/leaderboard' });
+
+  leaderboardWss.on('connection', (socket, request) => {
+    socket.on('message', async (rawMessage) => {
+      let payload;
+      try {
+        payload = JSON.parse(rawMessage.toString());
+      } catch {
+        sendWebSocketMessage(socket, { type: 'error', message: 'Invalid WebSocket request.' });
+        return;
+      }
+
+      if (payload?.type !== 'getLeaderboard'
+        || !['moves', 'time'].includes(payload.metric)) {
+        sendWebSocketMessage(socket, {
+          type: 'error',
+          message: 'Unsupported leaderboard request.',
+        });
+        return;
+      }
+
+      try {
+        const token = getCookieValue(request.headers.cookie, authCookieName);
+        const user = await findUserByToken(token);
+        const date = getCurrentDate();
+        leaderboardSubscriptions.set(socket, { metric: payload.metric, user });
+        const message = await getLeaderboard(payload.metric, date, user);
+        sendWebSocketMessage(socket, message);
+      } catch (error) {
+        console.error('Could not load a leaderboard WebSocket:', error);
+        sendWebSocketMessage(socket, {
+          type: 'error',
+          message: 'Could not load the leaderboard.',
+        });
+      }
+    });
+
+    socket.on('close', () => leaderboardSubscriptions.delete(socket));
+    socket.on('error', (error) => {
+      console.error('Leaderboard WebSocket error:', error);
+    });
+  });
+  leaderboardWss.on('error', (error) => {
+    console.error('Leaderboard WebSocket server error:', error);
+  });
 
   async function shutdown() {
+    for (const socket of leaderboardWss.clients) {
+      socket.close(1001, 'Server shutting down');
+    }
+    leaderboardWss.close();
     server.close(async (error) => {
       if (error) {
         console.error('Could not stop the HTTP server cleanly:', error);

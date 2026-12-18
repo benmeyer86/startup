@@ -8,6 +8,109 @@ function formatTime(totalSeconds) {
   return `${minutes}:${seconds}`;
 }
 
+function Leaderboard({ metric, user }) {
+  const [leaderboard, setLeaderboard] = React.useState(null);
+  const [error, setError] = React.useState('');
+
+  React.useEffect(() => {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const socket = new WebSocket(`${protocol}//${window.location.host}/ws/leaderboard`);
+    let active = true;
+    let receivedLeaderboard = false;
+
+    socket.addEventListener('open', () => {
+      socket.send(JSON.stringify({ type: 'getLeaderboard', metric }));
+    });
+    socket.addEventListener('message', (event) => {
+      if (!active) return;
+      try {
+        const message = JSON.parse(event.data);
+        if (message.type === 'error') {
+          setError(message.message || 'Could not load the leaderboard.');
+        } else if (message.type === 'leaderboard' && message.metric === metric) {
+          receivedLeaderboard = true;
+          setLeaderboard(message);
+          setError('');
+        }
+      } catch {
+        setError('Received an invalid leaderboard response.');
+      }
+    });
+    socket.addEventListener('error', () => {
+      if (active) setError('Could not connect to the leaderboard.');
+    });
+    socket.addEventListener('close', () => {
+      if (active && !receivedLeaderboard) {
+        setError('The leaderboard connection closed.');
+      }
+    });
+
+    return () => {
+      active = false;
+      socket.close();
+    };
+  }, [metric, user]);
+
+  const isMoves = metric === 'moves';
+  const title = isMoves ? 'Fewest moves leaderboard' : 'Fastest time leaderboard';
+  const scoreHeading = isMoves ? 'Moves' : 'Time';
+
+  return (
+    <section className="col-12 col-md-6 content-panel" aria-label={title}>
+      <h2>{title}</h2>
+      {error && <p role="alert">{error}</p>}
+      {!error && !leaderboard && <p role="status">Loading leaderboard...</p>}
+      {leaderboard && (
+        <div className="table-responsive">
+          <table className="table table-sm">
+            <thead>
+              <tr>
+                <th scope="col">Place</th>
+                <th scope="col">Player</th>
+                <th scope="col">{scoreHeading}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {Array.from({ length: 5 }, (_, index) => {
+                const entry = leaderboard.entries[index];
+                return (
+                  <tr key={`leader-${index}`}>
+                    <td>{entry ? entry.rank : index + 1}</td>
+                    <td>{entry?.username ?? '—'}</td>
+                    <td>
+                      {entry
+                        ? (isMoves ? entry.score : formatTime(entry.score))
+                        : '—'}
+                    </td>
+                  </tr>
+                );
+              })}
+              <tr className="leaderboard-separator" aria-label="Your placement">
+                <td colSpan="3">···</td>
+              </tr>
+              {leaderboard.userEntry && (
+                <tr>
+                  <td>{leaderboard.userEntry.rank}</td>
+                  <td>{leaderboard.userEntry.username}</td>
+                  <td>
+                    {isMoves
+                      ? leaderboard.userEntry.score
+                      : formatTime(leaderboard.userEntry.score)}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {!user && <p>Log in to see your placement when you have a score.</p>}
+      {user && leaderboard && !leaderboard.userEntry
+        && !leaderboard.entries.some((entry) => entry.username === user)
+        && <p>Complete today&apos;s deal to join the leaderboard.</p>}
+    </section>
+  );
+}
+
 export function Stats({ user }) {
   const [stats, setStats] = React.useState(null);
   const [error, setError] = React.useState('');
@@ -48,15 +151,15 @@ export function Stats({ user }) {
     <main className="container">
       <h1>Statistics</h1>
       <div className="row g-4 content-grid">
-        <div className="col-12 col-lg-6 content-panel">
-          <h2>Websocket Placeholder(s):</h2>
-          <p>Leaderboard (Time)</p>
-          <p>Leaderboard (Moves)</p>
-          <p>Chart (Time)</p>
-          <p>Chart (Moves)</p>
+        <div className="col-12">
+          <h2>Today&apos;s Leaderboards</h2>
+          <div className="row g-4">
+            <Leaderboard metric="moves" user={user} />
+            <Leaderboard metric="time" user={user} />
+          </div>
         </div>
 
-        <section className="col-12 col-lg-6 content-panel" aria-labelledby="personal-stats-heading">
+        <section className="col-12 content-panel" aria-labelledby="personal-stats-heading">
           <h2 id="personal-stats-heading">Game History</h2>
           {!user && <p>Log in to view your game statistics.</p>}
           {user && error && <p role="alert">{error}</p>}

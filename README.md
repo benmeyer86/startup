@@ -130,9 +130,9 @@ For this deliverable I did the following. I checked the box `[x]` and added a de
 
 For this deliverable I did the following. I checked the box `[x]` and added a description for things I completed.
 
-- [ ] I completed the prerequisites for this deliverable (Simon deployed, GitHub link, Git commits)
-- [ ] **Backend listens for WebSocket connection** - I did not complete this part of the deliverable.
-- [ ] **Frontend makes WebSocket connection** - I did not complete this part of the deliverable.
-- [ ] **Data sent over WebSocket connection** - I did not complete this part of the deliverable.
-- [ ] **WebSocket data displayed** - I did not complete this part of the deliverable.
+- [x] I completed the prerequisites for this deliverable (Simon deployed, GitHub link, Git commits)
+- [x] **Backend listens for WebSocket connection** - The service accepts leaderboard requests at `/ws/leaderboard`.
+- [x] **Frontend makes WebSocket connection** - The stats page opens separate connections for fewest-moves and fastest-time leaderboards.
+- [x] **Data sent over WebSocket connection** - The service sends today's top five and the logged-in player's placement when outside the top five.
+- [x] **WebSocket data displayed** - Both leaderboards are rendered on the stats page and update when a new game score is submitted.
 - [ ] **Application is fully functional** - I did not complete this part of the deliverable.
