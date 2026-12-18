@@ -2,30 +2,10 @@ const cookieParser = require('cookie-parser');
 const bcrypt = require('bcryptjs');
 const express = require('express');
 const uuid = require('uuid');
+const { closeDatabase, connectToDatabase, getDatabase } = require('./database');
 const app = express();
 
 const authCookieName = 'token';
-
-let users = [];
-
-class DailyEntry {
-  constructor(date) {
-    this.date = date;
-    this.success = false;
-    this.fewestMoves = null;
-    this.fastestTime = null;
-    this.completedAt = new Date().toISOString();
-  }
-}
-
-class DailyDeal {
-  constructor(date, board) {
-    this.date = date;
-    this.board = board;
-  }
-}
-
-const dailyDeals = new Map();
 
 const suits = ['♠', '♥', '♦', '♣'];
 const ranks = ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
@@ -62,14 +42,6 @@ function generateRandomDeal() {
   };
 }
 
-function getCurrentDayDeal() {
-  const date = new Date().toISOString().slice(0, 10);
-  if (!dailyDeals.has(date)) {
-    dailyDeals.set(date, new DailyDeal(date, generateRandomDeal()));
-  }
-  return dailyDeals.get(date);
-}
-
 const port = process.argv.length > 2 ? process.argv[2] : 4000;
 
 app.use(express.json());
@@ -81,39 +53,61 @@ app.use(express.static('public'));
 var apiRouter = express.Router();
 app.use(`/api`, apiRouter);
 
-apiRouter.get('/deal/today', (req, res) => {
-  res.send(getCurrentDayDeal());
+apiRouter.get('/deal/today', async (req, res) => {
+  const dailyDeals = getDatabase().collection('dailyDeals');
+  const date = new Date().toISOString().slice(0, 10);
+  let deal = await dailyDeals.findOne({ date });
+
+  if (!deal) {
+    try {
+      await dailyDeals.insertOne({ date, board: generateRandomDeal() });
+    } catch (error) {
+      if (error.code !== 11000) throw error;
+    }
+    deal = await dailyDeals.findOne({ date });
+  }
+
+  res.send({ date: deal.date, board: deal.board });
 });
 
 apiRouter.get('/stats/me', async (req, res) => {
-  const user = await findUser('token', req.cookies[authCookieName]);
+  const user = await findUserByToken(req.cookies[authCookieName]);
   if (!user) {
     res.status(401).send({ msg: 'Unauthorized' });
     return;
   }
 
-  const completedGames = user.games.filter((game) => game.success);
-  const recentGames = [...user.games]
-    .sort((a, b) => b.completedAt.localeCompare(a.completedAt))
-    .slice(0, 5);
+  const games = getDatabase().collection('games');
+  const [bestTime, fewestMoves, recentGames] = await Promise.all([
+    games.findOne(
+      { userId: user._id, 'fastestTime.time': { $type: 'number' } },
+      { sort: { 'fastestTime.time': 1 }, projection: { _id: 0, 'fastestTime.time': 1 } },
+    ),
+    games.findOne(
+      { userId: user._id, 'fewestMoves.moves': { $type: 'number' } },
+      { sort: { 'fewestMoves.moves': 1 }, projection: { _id: 0, 'fewestMoves.moves': 1 } },
+    ),
+    games.find({ userId: user._id })
+      .sort({ lastPlayedAt: -1 })
+      .limit(5)
+      .toArray(),
+  ]);
 
   res.send({
-    bestTime: completedGames.some((game) => game.fastestTime)
-      ? Math.min(...completedGames
-        .filter((game) => game.fastestTime)
-        .map((game) => game.fastestTime.time))
-      : null,
-    fewestMoves: completedGames.some((game) => game.fewestMoves)
-      ? Math.min(...completedGames
-        .filter((game) => game.fewestMoves)
-        .map((game) => game.fewestMoves.moves))
-      : null,
-    recentGames,
+    bestTime: bestTime?.fastestTime?.time ?? null,
+    fewestMoves: fewestMoves?.fewestMoves?.moves ?? null,
+    recentGames: recentGames.map((game) => ({
+      date: game.date,
+      success: game.success,
+      fewestMoves: game.fewestMoves,
+      fastestTime: game.fastestTime,
+      completedAt: (game.lastPlayedAt ?? game.startedAt).toISOString(),
+    })),
   });
 });
 
 apiRouter.post('/games', async (req, res) => {
-  const user = await findUser('token', req.cookies[authCookieName]);
+  const user = await findUserByToken(req.cookies[authCookieName]);
   if (!user) {
     res.status(401).send({ msg: 'Unauthorized' });
     return;
@@ -132,24 +126,60 @@ apiRouter.post('/games', async (req, res) => {
     return;
   }
 
-  let game = user.games.find((entry) => entry.date === date);
-  if (!game) {
-    game = new DailyEntry(date);
-    user.games.push(game);
+  const now = new Date();
+  const filter = { userId: user._id, date };
+  const update = [{
+    $set: {
+      userId: user._id,
+      date,
+      startedAt: { $ifNull: ['$startedAt', now] },
+      lastPlayedAt: now,
+      success: success ? true : { $ifNull: ['$success', false] },
+      completedAt: success ? now : { $ifNull: ['$completedAt', null] },
+      fewestMoves: success
+        ? {
+          $cond: [
+            {
+              $or: [
+                { $eq: [{ $ifNull: ['$fewestMoves.moves', null] }, null] },
+                { $lt: [moves, '$fewestMoves.moves'] },
+              ],
+            },
+            { moves, time },
+            { $ifNull: ['$fewestMoves', null] },
+          ],
+        }
+        : { $ifNull: ['$fewestMoves', null] },
+      fastestTime: success
+        ? {
+          $cond: [
+            {
+              $or: [
+                { $eq: [{ $ifNull: ['$fastestTime.time', null] }, null] },
+                { $lt: [time, '$fastestTime.time'] },
+              ],
+            },
+            { moves, time },
+            { $ifNull: ['$fastestTime', null] },
+          ],
+        }
+        : { $ifNull: ['$fastestTime', null] },
+    },
+  }];
+  const games = getDatabase().collection('games');
+
+  try {
+    await games.updateOne(filter, update, { upsert: true });
+  } catch (error) {
+    if (error.code !== 11000) throw error;
+    await games.updateOne(filter, update);
   }
 
-  if (success) {
-    game.success = true;
-    if (!game.fewestMoves || moves < game.fewestMoves.moves) {
-      game.fewestMoves = { moves, time };
-    }
-    if (!game.fastestTime || time < game.fastestTime.time) {
-      game.fastestTime = { moves, time };
-    }
-    game.completedAt = new Date().toISOString();
-  }
-
-  res.send(game);
+  const game = await games.findOne(filter, { projection: { _id: 0, userId: 0 } });
+  res.send({
+    ...game,
+    completedAt: (game.lastPlayedAt ?? game.startedAt).toISOString(),
+  });
 });
 
 apiRouter.post('/auth/create', async (req, res) => {
@@ -160,13 +190,13 @@ apiRouter.post('/auth/create', async (req, res) => {
     return;
   }
 
-  if (await findUser('username', username)) {
-    res.status(409).send({ msg: 'Existing user' });
-  } else {
+  try {
     const user = await createUser(username, password);
-
     setAuthCookie(res, user.token);
     res.send({ username: user.username });
+  } catch (error) {
+    if (error.code !== 11000) throw error;
+    res.status(409).send({ msg: 'Existing user' });
   }
 });
 
@@ -178,10 +208,14 @@ apiRouter.post('/auth/login', async (req, res) => {
     return;
   }
 
-  const user = await findUser('username', username);
+  const user = await getDatabase().collection('users').findOne({ username });
   if (user && await bcrypt.compare(password, user.password)) {
-    user.token = uuid.v4();
-    setAuthCookie(res, user.token);
+    const token = uuid.v4();
+    await getDatabase().collection('users').updateOne(
+      { _id: user._id },
+      { $set: { token } },
+    );
+    setAuthCookie(res, token);
     res.send({ username: user.username });
     return;
   }
@@ -189,7 +223,7 @@ apiRouter.post('/auth/login', async (req, res) => {
 });
 
 apiRouter.get('/auth/me', async (req, res) => {
-  const user = await findUser('token', req.cookies[authCookieName]);
+  const user = await findUserByToken(req.cookies[authCookieName]);
   if (!user) {
     res.status(401).send({ msg: 'Unauthorized' });
     return;
@@ -199,34 +233,26 @@ apiRouter.get('/auth/me', async (req, res) => {
 });
 
 apiRouter.delete('/auth/logout', async (req, res) => {
-  const user = await findUser('token', req.cookies[authCookieName]);
-  if (user) {
-    delete user.token;
+  const token = req.cookies[authCookieName];
+  if (token) {
+    await getDatabase().collection('users').updateOne(
+      { token },
+      { $unset: { token: '' } },
+    );
   }
   res.clearCookie(authCookieName);
   res.status(204).end();
 });
 
-const verifyAuth = async (req, res, next) => {
-  const user = await findUser('token', req.cookies[authCookieName]);
-  if (user) {
-    next();
-  } else {
-    res.status(401).send({ msg: 'Unauthorized' });
-  }
-};
-
 async function createUser(username, password) {
   const passwordHash = await bcrypt.hash(password, 10);
-
   const user = {
-    username: username,
+    username,
     password: passwordHash,
     token: uuid.v4(),
-    games: [],
+    createdAt: new Date(),
   };
-  users.push(user);
-
+  await getDatabase().collection('users').insertOne(user);
   return user;
 }
 
@@ -238,12 +264,58 @@ function setAuthCookie(res, token) {
   });
 }
 
-async function findUser(field, value) {
-  if (!value) return null;
-
-  return users.find((u) => u[field] === value);
+async function findUserByToken(token) {
+  if (!token) return null;
+  return getDatabase().collection('users').findOne({ token });
 }
 
-app.listen(port, () => {
-  console.log(`Listening on port ${port}`);
+app.use((error, req, res, next) => {
+  console.error('Request failed:', error);
+  if (res.headersSent) {
+    next(error);
+    return;
+  }
+  res.status(500).send({ msg: 'The service could not complete the request.' });
+});
+
+async function startService() {
+  const database = await connectToDatabase();
+  await Promise.all([
+    database.collection('users').createIndex({ username: 1 }, { unique: true }),
+    database.collection('users').createIndex({ token: 1 }, { unique: true, sparse: true }),
+    database.collection('games').createIndex({ userId: 1, date: 1 }, { unique: true }),
+    database.collection('games').createIndex({ userId: 1, lastPlayedAt: -1 }),
+    database.collection('dailyDeals').createIndex({ date: 1 }, { unique: true }),
+  ]);
+
+  const server = app.listen(port, () => {
+    console.log(`Listening on port ${port}`);
+  });
+
+  async function shutdown() {
+    server.close(async (error) => {
+      if (error) {
+        console.error('Could not stop the HTTP server cleanly:', error);
+      }
+      try {
+        await closeDatabase();
+      } catch (closeError) {
+        console.error('Could not close the MongoDB connection cleanly:', closeError);
+        process.exitCode = 1;
+      }
+    });
+  }
+
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+}
+
+startService().catch(async (error) => {
+  console.error('Could not start the service:', error);
+  try {
+    await closeDatabase();
+  } catch (closeError) {
+    console.error('Could not close MongoDB after startup failure:', closeError);
+  }
+  process.exitCode = 1;
 });
