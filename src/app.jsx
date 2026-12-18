@@ -8,6 +8,42 @@ import { Stats } from './stats/stats';
 
 export default function App() {
   const [user, setUser] = React.useState(null);
+
+  React.useEffect(() => {
+    const controller = new AbortController();
+
+    async function restoreSession() {
+      try {
+        const response = await fetch('/api/auth/me', {
+          signal: controller.signal,
+          credentials: 'same-origin',
+        });
+        if (response.status === 401 || response.status === 404) {
+          setUser(null);
+          return;
+        }
+        if (!response.ok) {
+          throw new Error(`Could not restore the login session (${response.status}).`);
+        }
+
+        const result = await response.json();
+        if (typeof result.username !== 'string' || !result.username) {
+          throw new Error('The server returned an invalid login session.');
+        }
+        setUser(result.username);
+      } catch (error) {
+        if (!(error instanceof Error) || error.name !== 'AbortError') {
+          console.error(
+            error instanceof Error ? error.message : 'Could not restore the login session.',
+          );
+        }
+      }
+    }
+
+    restoreSession();
+    return () => controller.abort();
+  }, []);
+
   return (
     <BrowserRouter>
       <div className="body bg-dark text-light">
@@ -27,7 +63,7 @@ export default function App() {
 
         <Routes>
           <Route path='/' element={<Play user={user} />} exact />
-          <Route path='/login' element={<Login setUser={setUser} />} />
+          <Route path='/login' element={<Login user={user} setUser={setUser} />} />
           <Route path='/stats' element={<Stats user={user} />} />
           <Route path='*' element={<NotFound />} />
         </Routes>

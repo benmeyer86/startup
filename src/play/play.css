@@ -19,11 +19,7 @@
   margin: 0;
 }
 
-.solitaire-game button {
-  font-family: inherit;
-}
-
-.new-game-button {
+.undo-button {
   width: auto;
   padding: 0.4rem 0.75rem;
   border: 1px solid #dce3dc;
@@ -33,7 +29,41 @@
   font-weight: 700;
 }
 
-.new-game-button:hover {
+.undo-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.restart-button {
+  width: auto;
+  padding: 0.4rem 0.75rem;
+  border: 1px solid #dce3dc;
+  border-radius: 4px;
+  background: #fff;
+  color: #8d2925;
+  font-weight: 700;
+}
+
+.game-result-message {
+  margin: 1rem 0 0;
+  text-align: center;
+}
+
+.solitaire-game button {
+  font-family: inherit;
+}
+
+.start-deal-button {
+  width: auto;
+  padding: 0.4rem 0.75rem;
+  border: 1px solid #dce3dc;
+  border-radius: 4px;
+  background: #fff;
+  color: #26332c;
+  font-weight: 700;
+}
+
+.start-deal-button:hover {
   background: #e7ece7;
 }
 
@@ -113,6 +143,11 @@
 
 .foundation-slot.has-card:hover {
   background: #ededed;
+}
+
+.foundation-slot.selected {
+  border: 3px solid #f3d45c;
+  box-shadow: 0 0 0 1px #26332c;
 }
 
 .playing-card {
